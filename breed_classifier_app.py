@@ -1,0 +1,369 @@
+# breed_classifier_app.py
+import os
+import io
+from flask import Flask, request, jsonify, render_template_string
+from PIL import Image
+import torch
+import torchvision.transforms as transforms
+import torch.nn.functional as F
+import torchvision.models as models
+import torch.nn as nn
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+
+
+class BreedClassifier:
+    def __init__(self):
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model = None
+        self.class_names = []
+        self.loaded = False
+
+        self.transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                                 std=[0.229, 0.224, 0.225])
+        ])
+
+    def load_model(self):
+        try:
+            model_path = 'data/models/breed_model.pth'
+            class_names_path = 'data/oxford_pets/class_names.txt'
+
+            # 加载类别名称
+            if os.path.exists(class_names_path):
+                with open(class_names_path, 'r', encoding='utf-8') as f:
+                    self.class_names = [line.strip() for line in f.readlines() if line.strip()]
+
+            # 加载模型
+            if os.path.exists(model_path):
+                # 创建模型架构
+                self.model = models.resnet50(weights='IMAGENET1K_V1')
+                self.model.fc = nn.Sequential(
+                    nn.Dropout(0.5),
+                    nn.Linear(2048, len(self.class_names))
+                )
+                self.model = self.model.to(self.device)
+
+                # 加载权重
+                checkpoint = torch.load(model_path, map_location=self.device, weights_only=False)
+                self.model.load_state_dict(checkpoint['model_state_dict'])
+                self.model.eval()
+
+                self.loaded = True
+                print(f"模型加载成功，支持 {len(self.class_names)} 个品种")
+                return True
+
+        except Exception as e:
+            print(f"模型加载失败: {e}")
+            return False
+
+    def predict(self, image):
+        if not self.loaded:
+            return None
+
+        try:
+            if image.mode != 'RGB':
+                image = image.convert('RGB')
+
+            input_tensor = self.transform(image).unsqueeze(0).to(self.device)
+
+            with torch.no_grad():
+                outputs = self.model(input_tensor)
+                probabilities = F.softmax(outputs, dim=1)
+
+                # 获取top-5预测
+                top_probs, top_indices = torch.topk(probabilities, 5)
+
+                results = []
+                for i in range(5):
+                    class_idx = top_indices[0][i].item()
+                    confidence = top_probs[0][i].item()
+                    breed_name = self.class_names[class_idx].replace('_', ' ').title()
+
+                    results.append({
+                        'breed': breed_name,
+                        'confidence': f"{confidence * 100:.1f}%",
+                        'raw_confidence': confidence
+                    })
+
+                return results
+
+        except Exception as e:
+            print(f"预测失败: {e}")
+            return None
+
+
+# 全局分类器
+classifier = BreedClassifier()
+
+
+@app.route('/')
+def index():
+    return render_template_string('''
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>宠物品种智能识别系统</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            font-family: 'Segoe UI', sans-serif; 
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh; padding: 20px;
+        }
+        .container {
+            max-width: 900px; margin: 0 auto;
+            background: rgba(255, 255, 255, 0.95);
+            border-radius: 20px; padding: 40px;
+            box-shadow: 0 20px 40px rgba(0,0,0,0.15);
+        }
+        .header { text-align: center; margin-bottom: 30px; }
+        .header h1 {
+            color: #2c3e50; font-size: 2.5em; margin-bottom: 10px;
+            background: linear-gradient(45deg, #667eea, #764ba2);
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        }
+        .upload-area { 
+            border: 3px dashed #007bff; padding: 50px 30px; 
+            text-align: center; margin: 20px 0; border-radius: 15px;
+            background: linear-gradient(45deg, #f8f9fa, #e3f2fd);
+            transition: all 0.3s ease; cursor: pointer;
+        }
+        .upload-area.dragover {
+            border-color: #28a745; 
+            background: linear-gradient(45deg, #e8f5e8, #c8e6c9);
+            transform: translateY(-3px);
+        }
+        .upload-btn {
+            background: linear-gradient(45deg, #007bff, #0056b3);
+            color: white; border: none; padding: 12px 30px;
+            border-radius: 25px; cursor: pointer; font-size: 16px;
+            margin: 8px; transition: all 0.3s ease;
+        }
+        .upload-btn:hover { transform: translateY(-2px); }
+        .upload-btn:disabled { background: #6c757d; cursor: not-allowed; }
+
+        .result-section { 
+            background: linear-gradient(45deg, #e8f5e8, #c8e6c9); 
+            padding: 25px; border-radius: 15px; margin-top: 20px;
+            border-left: 5px solid #28a745;
+        }
+        .breed-item { 
+            background: white; margin: 10px 0; padding: 15px; 
+            border-radius: 10px; display: flex; 
+            justify-content: space-between; align-items: center;
+            transition: transform 0.2s ease;
+        }
+        .breed-item:hover { transform: translateX(5px); }
+        .confidence { font-weight: bold; font-size: 18px; }
+        .confidence.high { color: #007bff; }
+        .confidence.medium { color: #28a745; }
+        .confidence.low { color: #ffc107; }
+        .image-preview { max-width: 200px; max-height: 200px; 
+                        border-radius: 10px; margin: 15px auto; display: block; }
+        .loading { color: #007bff; text-align: center; padding: 30px; 
+                  font-size: 18px; animation: pulse 1.5s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>宠物品种智能识别</h1>
+            <p style="color: #6c757d; font-size: 16px;">支持37种宠物品种精准识别</p>
+        </div>
+
+        <div class="upload-area" id="uploadArea">
+            <h3 id="uploadTitle" style="color: #007bff; margin-bottom: 15px;">
+                上传宠物照片进行品种识别
+            </h3>
+            <p id="uploadDesc" style="color: #6c757d; margin-bottom: 20px;">
+                支持拖拽上传或点击选择 (JPG, PNG, GIF)
+            </p>
+            <img id="imagePreview" class="image-preview" style="display: none;">
+            <div>
+                <input type="file" id="imageInput" accept="image/*" style="display: none;">
+                <button class="upload-btn" onclick="document.getElementById('imageInput').click()">
+                    选择照片
+                </button>
+                <button class="upload-btn" id="analyzeBtn" onclick="analyzeImage()" disabled>
+                    开始识别
+                </button>
+            </div>
+        </div>
+
+        <div id="result"></div>
+    </div>
+
+    <script>
+        let dragCounter = 0;
+
+        document.getElementById('imageInput').addEventListener('change', function(e) {
+            if (e.target.files.length > 0) {
+                previewImage(e.target.files[0]);
+            }
+        });
+
+        function previewImage(file) {
+            if (!file.type.startsWith('image/')) {
+                alert('请选择图片文件');
+                return;
+            }
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const preview = document.getElementById('imagePreview');
+                preview.src = e.target.result;
+                preview.style.display = 'block';
+
+                document.getElementById('uploadTitle').textContent = '已选择: ' + file.name;
+                document.getElementById('uploadDesc').textContent = '点击"开始识别"进行品种分析';
+                document.getElementById('analyzeBtn').disabled = false;
+            };
+            reader.readAsDataURL(file);
+        }
+
+        // 拖拽功能
+        const uploadArea = document.getElementById('uploadArea');
+
+        ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+            uploadArea.addEventListener(eventName, preventDefaults, false);
+        });
+
+        function preventDefaults(e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+
+        uploadArea.addEventListener('dragenter', function(e) {
+            dragCounter++;
+            uploadArea.classList.add('dragover');
+        });
+
+        uploadArea.addEventListener('dragleave', function(e) {
+            dragCounter--;
+            if (dragCounter <= 0) {
+                uploadArea.classList.remove('dragover');
+                dragCounter = 0;
+            }
+        });
+
+        uploadArea.addEventListener('drop', function(e) {
+            dragCounter = 0;
+            uploadArea.classList.remove('dragover');
+
+            const files = e.dataTransfer.files;
+            if (files.length > 0 && files[0].type.startsWith('image/')) {
+                const dt = new DataTransfer();
+                dt.items.add(files[0]);
+                document.getElementById('imageInput').files = dt.files;
+                previewImage(files[0]);
+            }
+        });
+
+        async function analyzeImage() {
+            const input = document.getElementById('imageInput');
+            const resultDiv = document.getElementById('result');
+
+            if (!input.files[0]) {
+                alert('请先选择一张宠物照片');
+                return;
+            }
+
+            resultDiv.innerHTML = '<div class="result-section loading">AI正在分析宠物品种，请稍候...</div>';
+
+            const formData = new FormData();
+            formData.append('file', input.files[0]);
+
+            try {
+                const response = await fetch('/classify', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const result = await response.json();
+
+                if (result.success) {
+                    displayResults(result.predictions);
+                } else {
+                    resultDiv.innerHTML = '<div class="result-section" style="background: #f8d7da; border-left-color: #dc3545;">识别失败: ' + result.error + '</div>';
+                }
+            } catch (error) {
+                resultDiv.innerHTML = '<div class="result-section" style="background: #f8d7da; border-left-color: #dc3545;">网络错误: ' + error.message + '</div>';
+            }
+        }
+
+        function displayResults(predictions) {
+            const resultDiv = document.getElementById('result');
+            let html = '<div class="result-section"><h3>品种识别结果 (Top-5)</h3>';
+
+            const medals = ['🥇', '🥈', '🥉', '🏅', '🎖️'];
+
+            predictions.forEach((pred, index) => {
+                const confidenceClass = pred.raw_confidence > 0.5 ? 'high' : 
+                                      pred.raw_confidence > 0.3 ? 'medium' : 'low';
+
+                html += '<div class="breed-item">';
+                html += '<div><span style="font-size: 20px; margin-right: 10px;">' + medals[index] + '</span>';
+                html += '<span style="font-size: 18px; font-weight: bold;">' + pred.breed + '</span></div>';
+                html += '<div class="confidence ' + confidenceClass + '">' + pred.confidence + '</div>';
+                html += '</div>';
+            });
+
+            html += '<div style="margin-top: 20px; text-align: center;">';
+            html += '<button class="upload-btn" onclick="resetAnalysis()">识别其他照片</button>';
+            html += '</div></div>';
+
+            resultDiv.innerHTML = html;
+        }
+
+        function resetAnalysis() {
+            document.getElementById('result').innerHTML = '';
+            document.getElementById('imageInput').value = '';
+            document.getElementById('imagePreview').style.display = 'none';
+            document.getElementById('analyzeBtn').disabled = true;
+            document.getElementById('uploadTitle').textContent = '上传宠物照片进行品种识别';
+            document.getElementById('uploadDesc').textContent = '支持拖拽上传或点击选择 (JPG, PNG, GIF)';
+        }
+    </script>
+</body>
+</html>
+    ''')
+
+
+@app.route('/classify', methods=['POST'])
+def classify():
+    if not classifier.loaded:
+        return jsonify({'success': False, 'error': '模型未加载'})
+
+    if 'file' not in request.files:
+        return jsonify({'success': False, 'error': '没有上传文件'})
+
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({'success': False, 'error': '没有选择文件'})
+
+    try:
+        image = Image.open(io.BytesIO(file.read())).convert('RGB')
+        predictions = classifier.predict(image)
+
+        if predictions:
+            return jsonify({'success': True, 'predictions': predictions})
+        else:
+            return jsonify({'success': False, 'error': '识别失败'})
+
+    except Exception as e:
+        return jsonify({'success': False, 'error': f'处理失败: {str(e)}'})
+
+
+if __name__ == '__main__':
+    print("=== 宠物品种识别系统启动 ===")
+    if classifier.load_model():
+        print("模型加载成功，启动Web服务...")
+        app.run(debug=True, host='0.0.0.0', port=5000)
+    else:
+        print("模型加载失败，请检查文件路径")
